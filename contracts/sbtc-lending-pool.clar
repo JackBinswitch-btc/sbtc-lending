@@ -82,14 +82,15 @@
     )
     (asserts! (> amount u0) err-invalid-amount)
 
-    ;; Transfer sBTC from user to contract
-    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer amount tx-sender contract-principal none))
-
-    ;; Update user's supply
+    ;; Update user's supply (state update before external call - CEI pattern)
     (map-set supplies tx-sender (+ current-supply amount))
 
     ;; Update total supplied
     (var-set total-supplied (+ (var-get total-supplied) amount))
+
+    ;; Transfer sBTC from user to contract
+    ;; If this fails, all state changes above are atomically rolled back
+    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer amount tx-sender contract-principal none))
 
     (ok true)
   )
@@ -131,9 +132,7 @@
     (asserts! (> borrow-amount u0) err-invalid-amount)
     (asserts! (<= borrow-amount max-borrow) err-insufficient-collateral)
 
-    ;; Transfer collateral from user to contract
-    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer collateral-amount tx-sender contract-principal none))
-
+    ;; Update state before external calls (CEI pattern)
     ;; Handle existing position or create new one
     (match existing-position
       position
@@ -156,6 +155,10 @@
         (var-set total-borrowed (+ (var-get total-borrowed) borrow-amount))
       )
     )
+
+    ;; Transfer collateral from user to contract
+    ;; If this fails, all state changes above are atomically rolled back
+    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer collateral-amount tx-sender contract-principal none))
 
     ;; Transfer borrowed sBTC from contract to user
     (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
@@ -180,38 +183,38 @@
     )
     (asserts! (> amount u0) err-invalid-amount)
 
-    ;; Transfer repayment from user to contract
-    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer repay-amount tx-sender contract-principal none))
-
-    ;; Update position
+    ;; Update state before external calls (CEI pattern)
     (if (is-eq repay-amount (get amount position))
-      ;; Full repayment - return all collateral
+      ;; Full repayment - remove position
       (begin
-        ;; Transfer collateral back to user
-        (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
-          transfer (get collateral position) tx-sender recipient none)))
-
-        ;; Remove position
         (map-delete borrows tx-sender)
         (var-set total-borrowed (- (var-get total-borrowed) repay-amount))
-        (ok true)
       )
-      ;; Partial repayment - reduce debt proportionally
+      ;; Partial repayment - update position
       (begin
-        ;; Transfer proportional collateral back to user
-        (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
-          transfer collateral-to-return tx-sender recipient none)))
-
-        ;; Update position
         (map-set borrows tx-sender {
           amount: new-debt,
           collateral: remaining-collateral,
           last-update: stacks-block-height
         })
         (var-set total-borrowed (- (var-get total-borrowed) repay-amount))
-        (ok true)
       )
     )
+
+    ;; Transfer repayment from user to contract
+    (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer repay-amount tx-sender contract-principal none))
+
+    ;; Return collateral to user
+    (if (is-eq repay-amount (get amount position))
+      ;; Full repayment - return all collateral
+      (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
+        transfer (get collateral position) tx-sender recipient none)))
+      ;; Partial repayment - return proportional collateral
+      (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
+        transfer collateral-to-return tx-sender recipient none)))
+    )
+
+    (ok true)
   )
 )
 
@@ -230,7 +233,13 @@
     )
     (asserts! (< health-factor liquidation-ratio) err-position-healthy)
 
+    ;; Update state before external calls (CEI pattern)
+    ;; Remove position and update totals first
+    (map-delete borrows borrower)
+    (var-set total-borrowed (- (var-get total-borrowed) debt))
+
     ;; Liquidator must repay the debt
+    ;; If this fails, all state changes above are atomically rolled back
     (try! (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token transfer debt tx-sender contract-principal none))
 
     ;; Transfer liquidator reward (10% penalty bonus) to liquidator
@@ -240,10 +249,6 @@
     ;; Return remaining collateral to borrower
     (try! (as-contract (contract-call? 'SM3VDXK3WZZSA84XXFKAFAF15NNZX32CTSG82JFQ4.sbtc-token
       transfer remaining-collateral tx-sender borrower none)))
-
-    ;; Remove position
-    (map-delete borrows borrower)
-    (var-set total-borrowed (- (var-get total-borrowed) debt))
 
     (ok true)
   )
